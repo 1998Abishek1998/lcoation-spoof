@@ -5,10 +5,7 @@
 //   One-time:  brew install pipx && pipx install pymobiledevice3   (iPhone: Developer Mode on, cable, Trust)
 //   Run:       node iphone-location.mjs                      (opens http://127.0.0.1:4646)
 //
-//   Phone app: cd phone-app && npm install && npm run build, then: node iphone-location.mjs --phone
-//              (scan the QR code with the iPhone; both on the same Wi-Fi)
-//
-// No npm install needed without --phone (Node 18+). Options: PORT=5000, PMD_PYTHON=/path/to/python, IPHONE_UDID=<udid>
+// No npm install needed (Node 18+). Options: PORT=5000, PMD_PYTHON=/path/to/python, IPHONE_UDID=<udid>
 
 import http from 'node:http';
 import { spawn, execFile } from 'node:child_process';
@@ -16,14 +13,8 @@ import readline from 'node:readline';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 
 const PORT = Number(process.env.PORT || 4646);
-const PHONE = process.argv.includes('--phone');
-const HOST = PHONE ? '0.0.0.0' : '127.0.0.1';
-const PHONE_DIR = fileURLToPath(new URL('phone-app', import.meta.url));
-const KEY_PATH = path.join(os.homedir(), '.iphone-location-key');
 const HELPER_PATH = path.join(os.tmpdir(), 'iphone-location-helper.py');
 const ORIGINS = new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`]);
 const HOSTS = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
@@ -369,54 +360,12 @@ const routes = {
   'POST /api/drive/stop': () => { stopDrive(); return { ok: true }; },
 };
 
-// ---------- phone app (--phone): the built React app, plus a secret key for API calls from the Wi-Fi ----------
-let phoneKey = '';
-function loadPhoneKey() {
-  // Kept between runs so the home-screen icon keeps working. Delete the file to revoke old links.
-  try { phoneKey = fs.readFileSync(KEY_PATH, 'utf8').trim(); } catch {}
-  if (phoneKey.length < 32) {
-    phoneKey = crypto.randomBytes(16).toString('hex');
-    fs.writeFileSync(KEY_PATH, phoneKey, { mode: 0o600 });
-  }
-}
-function keyOk(k) {
-  const a = Buffer.from(String(k || '')), b = Buffer.from(phoneKey);
-  return PHONE && b.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
-}
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml' };
-function sendPhoneFile(pathname, res) {
-  const name = pathname.slice('/phone/'.length) || 'index.html';
-  // Only plain names, at most one folder deep (what Vite emits), so no path can leave dist/.
-  if (!/^(assets\/)?[\w-][\w.-]*$/.test(name)) { res.writeHead(404); return res.end(); }
-  fs.readFile(path.join(PHONE_DIR, 'dist', name), (err, data) => {
-    if (err) { res.writeHead(404); return res.end('not found'); }
-    res.writeHead(200, { 'content-type': MIME[path.extname(name)] || 'application/octet-stream', 'cache-control': 'no-cache' });
-    res.end(data);
-  });
-}
-function showPhoneLink() {
-  execFile('scutil', ['--get', 'LocalHostName'], async (err, out) => {
-    const ip = Object.values(os.networkInterfaces()).flat().find((i) => i.family === 'IPv4' && !i.internal)?.address;
-    const host = err ? ip : `${out.trim()}.local`; // the .local name survives IP changes
-    if (!host) return console.log('  No network found. Join the Wi-Fi and start again.');
-    const link = (h) => `http://${h}:${PORT}/phone/?k=${phoneKey}`;
-    console.log(`  Phone app: scan with the iPhone camera, then Share > Add to Home Screen.\n  Keep this link private: it controls your phone's location.\n\n  ${link(host)}`);
-    if (ip && ip !== host) console.log(`  If that doesn't open: ${link(ip)}`);
-    try {
-      const qr = await import(path.join(PHONE_DIR, 'node_modules/qrcode-terminal/lib/main.js'));
-      qr.default.generate(link(host), { small: true });
-    } catch { console.log('  (No QR code: run npm install in phone-app)'); }
-  });
-}
-
 const server = http.createServer(async (req, res) => {
   // Anyone on the network can fake a Host header, so "local" also needs a loopback connection.
   const local = req.socket.remoteAddress === '127.0.0.1' && HOSTS.has(req.headers.host || '');
   let url;
   try { url = new URL(req.url, 'http://localhost'); } catch { res.writeHead(400); return res.end(); }
-  if (PHONE && req.method === 'GET' && url.pathname.startsWith('/phone/')) return sendPhoneFile(url.pathname, res);
-  const keyed = keyOk(req.headers['x-key'] || url.searchParams.get('k'));
-  if (!local && !keyed) return sendJson(res, 403, { error: 'Wrong or missing key. Scan the QR code on the Mac again.' });
+  if (!local) return sendJson(res, 403, { error: 'forbidden' });
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(PAGE);
@@ -435,7 +384,7 @@ const server = http.createServer(async (req, res) => {
   if (!handler) return sendJson(res, 404, { error: 'not found' });
   if (req.method === 'POST') {
     // Only this page may drive the phone: blocks other websites from posting to localhost.
-    if ((!keyed && !ORIGINS.has(req.headers.origin || '')) || !/application\/json/.test(req.headers['content-type'] || '')) {
+    if ((!ORIGINS.has(req.headers.origin || '')) || !/application\/json/.test(req.headers['content-type'] || '')) {
       return sendJson(res, 403, { error: 'forbidden' });
     }
   }
@@ -458,13 +407,6 @@ function shutdown() {
 }
 
 function main() {
-  if (PHONE) {
-    if (!fs.existsSync(path.join(PHONE_DIR, 'dist/index.html'))) {
-      console.error('The phone app is not built yet. Run:  cd phone-app && npm install && npm run build');
-      process.exit(1);
-    }
-    loadPhoneKey();
-  }
   fs.writeFileSync(HELPER_PATH, HELPER);
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
@@ -472,10 +414,9 @@ function main() {
     console.error(e.code === 'EADDRINUSE' ? `Port ${PORT} is busy. Is it already running? Or start with PORT=4747 node iphone-location.mjs` : e.message);
     process.exit(1);
   });
-  server.listen(PORT, HOST, () => {
+  server.listen(PORT, '127.0.0.1', () => {
     const url = `http://127.0.0.1:${PORT}`;
     console.log(`\n  iPhone Location Changer is running at ${url}\n  Press Ctrl+C to stop (the phone goes back to its real GPS).\n`);
-    if (PHONE) showPhoneLink();
     checkPmd().then((p) => { iphone.pmd = p; emitStatus(); if (!p.ok) console.log('  Note: pymobiledevice3 not found. Install it with: brew install pipx && pipx install pymobiledevice3\n'); });
     if (process.platform === 'darwin' && !process.argv.includes('--no-open')) spawn('open', [url], { stdio: 'ignore', detached: true }).unref();
   });
@@ -495,10 +436,10 @@ def status(msg):
 
 DEV_MODE = ("Developer Mode is off. On the iPhone open Settings > Privacy & Security > Developer Mode, turn it on "
             "and let the phone restart. If you can't see that option, run in Terminal:  pymobiledevice3 amfi reveal-developer-mode")
-TUNNELD = ("Couldn't open the developer tunnel. On Wi-Fi, plug in the cable and try again. On iOS 17.0 to 17.3 in another Terminal window run:  "
+TUNNELD = ("Couldn't open the developer tunnel. Check the cable and try again. On iOS 17.0 to 17.3 in another Terminal window run:  "
            "sudo pymobiledevice3 remote tunneld  , keep it open, then click Try again. (iOS 17.4+ doesn't need this.)")
 HINTS = {
-    "NoDeviceConnectedError": "No iPhone found. Unlock it and connect it with a cable, or for Wi-Fi: plug in once, run  pymobiledevice3 lockdown wifi-connections on  , and keep both on the same Wi-Fi.",
+    "NoDeviceConnectedError": "No iPhone found. Unlock it and connect it with a cable.",
     "DeviceNotFoundError": "That iPhone isn't connected. Check the cable and unlock the phone.",
     "ConnectionFailedToUsbmuxdError": "Couldn't reach the Mac's USB device service. Reconnect the cable and try again.",
     "PairingDialogResponsePendingError": "Tap Trust on the iPhone and enter its passcode, then click Try again.",
@@ -536,7 +477,7 @@ async def open_tunnel(stack, udid):
     if UserspaceRsdTunnel is not None:
         status("Opening the developer tunnel (no sudo needed)...")
         try:
-            return await stack.enter_async_context(UserspaceRsdTunnel(serial=udid, remotepairing_fallback=True))
+            return await stack.enter_async_context(UserspaceRsdTunnel(serial=udid, remotepairing_fallback=False))
         except Exception as e:
             if type(e).__name__ != "UserspaceTunnelUnavailableError":
                 raise
@@ -558,7 +499,7 @@ async def open_session(stack):
     from pymobiledevice3.services.mobile_image_mounter import auto_mount
     from pymobiledevice3.exceptions import AlreadyMountedError
 
-    status("Looking for an iPhone (cable or Wi-Fi)...")
+    status("Looking for an iPhone on the cable...")
     lockdown = await create_using_usbmux(serial=os.environ.get("IPHONE_UDID") or None)
     name = lockdown.all_values.get("DeviceName") or "iPhone"
     version = lockdown.product_version
